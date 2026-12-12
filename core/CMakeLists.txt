@@ -101,6 +101,7 @@ add_library(openpete_core STATIC
     psx/boot.c
     psx/dispatch.c
     psx/psx_bios.c
+    psx/psx_bios_kernel_seed.c
     psx/cdrom_mmio.c
     psx/disc_cache.c
     psx/exe_loader.cpp
@@ -212,6 +213,7 @@ add_library(openpete_core STATIC
     # Host-backed PSX memory card (save/load).
     # See notes/plans/openpete-memcard-host-backed.md.
     host/memcard.c
+    host/atomic_file.c
 
     # Data-parallel extraction worker pool (--extract-threads). See
     # openpete_workpool.h for the threading contracts (C1-C5).

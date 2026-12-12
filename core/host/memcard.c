@@ -1,9 +1,9 @@
-/* memcard.c — host-backed PlayStation memory card. See openpete_memcard.h.
+/* memcard.c - host-backed PlayStation memory card. See openpete_memcard.h.
  *
  * Two raw 128 KiB card images (.mcr) with the standard PSX directory
- * structure, persisted write-through to disk. The layout / checksum /
- * free-block logic mirrors the (unlinked) reference in
- * third_party/psxrecomp/runner/src/runtime.c and the nocash PSX specs.
+ * structure, persisted write-through to disk. The layout, the XOR
+ * checksums and the free-block chain follow the memory card format in the
+ * nocash PSX specs.
  *
  * Card image layout (1024 sectors x 128 bytes = 128 KiB):
  *   Block 0 (sectors 0-63) = directory
@@ -18,11 +18,12 @@
  */
 
 #include "openpete_memcard.h"
+#include "openpete_atomic_file.h"
 #include "openpete_log.h"
 #include "openpete_paths.h"
-#include "openpete_mods.h" /* openpete_mods_modset_tag — save safety */
+#include "openpete_mods.h" /* openpete_mods_modset_tag - save safety */
 
-extern int openpete_speculative; /* openpete_fiber.h — runahead lookahead */
+extern int openpete_speculative; /* openpete_fiber.h - runahead lookahead */
 
 #include <errno.h>
 #include <stddef.h>
@@ -55,6 +56,7 @@ extern int openpete_speculative; /* openpete_fiber.h — runahead lookahead */
  * the PsyCross game header). Values are the PSYQ ABI constants. */
 #define MC_ERR_NONE            0
 #define MC_ERR_CARD_NOT_EXIST  1
+#define MC_ERR_CARD_INVALID    2   /* communication error: the write did not land */
 #define MC_ERR_NEW_CARD        3
 #define MC_ERR_NOT_FORMAT      4
 #define MC_ERR_FILE_NOT_EXIST  5
@@ -72,6 +74,12 @@ extern int openpete_speculative; /* openpete_fiber.h — runahead lookahead */
 /* --- state ---------------------------------------------------------------- */
 
 static uint8_t s_card[2][MC_CARD_SIZE];
+static uint8_t s_disk[2][MC_CARD_SIZE];        /* the image as last persisted */
+/* Writes to the slot are refused: its file is a headered image loaded
+ * read-only (s_readonly), or no card path resolved (s_mem_only). */
+static int     s_readonly[2];
+static int     s_mem_only[2];
+static int     s_refuse_warned[2];
 static int     s_present[2]      = { 1, 1 };   /* both cards inserted by default */
 static int     s_loaded[2]       = { 0, 0 };
 static int     s_new_card[2]     = { 1, 1 };   /* "new card" latch, clears on 1st probe */
@@ -80,7 +88,7 @@ static char    s_path_override[2][1024];       /* --card1 / --card2 */
 static char    s_dir_override[1024];           /* --card-dir */
 static int     s_unformatted     = 0;          /* --card-unformatted */
 
-/* Per-modset save safety (modding plan P3): a sidecar "<image>.modset"
+/* Per-modset save safety: a sidecar "<image>.modset"
  * records the modset tag the card's progress belongs to. Mismatch at
  * open warns (never blocks); --adopt-saves retags explicitly. */
 static int  s_adopt = 0;                       /* --adopt-saves */
@@ -94,10 +102,12 @@ static int     s_mc_status = MC_SYNC_NOTHING;
 
 /* --- directory / image helpers -------------------------------------------- */
 
-/* Resolve the cards directory, creating it as needed. `cards` is a sibling
- * of savestate.c's `states` under whichever layout openpete_paths.h
- * resolved — the game folder for a portable install, the per-user state
- * directory otherwise. Returns 0 ok. */
+/** @brief Write the directory holding the card images into out, creating it as needed.
+ *
+ * Precedence: the --card-dir override, then the OPENPETE_CARD_DIR
+ * environment variable, then the `cards` leaf of openpete_paths_state_dir,
+ * a sibling of the save-states' `states` directory. The directory is made
+ * with its creation result ignored for the first two sources. */
 static int mc_resolve_card_dir(char* out, size_t out_size)
 {
     if (s_dir_override[0]) {
@@ -114,20 +124,51 @@ static int mc_resolve_card_dir(char* out, size_t out_size)
     return openpete_paths_state_dir("cards", out, out_size, 1);
 }
 
-/* Fill s_path[slot] with the image path for this slot. */
+/** @brief Replace the slot's image path with the file a symbolic link at it names.
+ *
+ * The whole-image write replaces the directory entry at the path, which
+ * would turn a link into a regular file and leave its target unwritten,
+ * while the in-place frame write follows the link. Resolving the link once
+ * sends both writers to the target. A path that is not a link, or whose
+ * target does not resolve, is kept. No-op on Windows.
+ * @param slot Card slot, 0 or 1. */
+static void mc_follow_link(int slot)
+{
+#ifndef _WIN32
+    struct stat st;
+    char* real;
+    if (lstat(s_path[slot], &st) != 0 || !S_ISLNK(st.st_mode)) return;
+    real = realpath(s_path[slot], NULL);
+    if (!real) return;
+    if (strlen(real) < sizeof(s_path[slot]))
+        snprintf(s_path[slot], sizeof(s_path[slot]), "%s", real);
+    free(real);
+#else
+    (void)slot;
+#endif
+}
+
+/** @brief Write the slot's image path into s_path[slot] and return 0, or -1 when no card directory resolves.
+ *
+ * An explicit --card1/--card2 path is used as given; otherwise the path is
+ * card<slot+1>.mcr in the directory mc_resolve_card_dir returns. A symbolic
+ * link at the path is resolved to its target. */
 static int mc_resolve_path(int slot)
 {
     if (s_path_override[slot][0]) {
         snprintf(s_path[slot], sizeof(s_path[slot]), "%s", s_path_override[slot]);
+        mc_follow_link(slot);
         return 0;
     }
     char dir[1024];
     if (mc_resolve_card_dir(dir, sizeof(dir)) != 0) return -1;
     snprintf(s_path[slot], sizeof(s_path[slot]), "%s%ccard%d.mcr",
              dir, MC_SEP, slot + 1);
+    mc_follow_link(slot);
     return 0;
 }
 
+/// @brief Return the XOR of the first 127 bytes of a 128-byte card frame, the value its last byte holds.
 static uint8_t mc_frame_checksum(const uint8_t* frame)
 {
     uint8_t x = 0;
@@ -135,7 +176,11 @@ static uint8_t mc_frame_checksum(const uint8_t* frame)
     return x;
 }
 
-/* Write a freshly-formatted card image into `card`. */
+/** @brief Write a freshly formatted card image into card.
+ *
+ * Zeroes the MC_CARD_SIZE bytes, writes the "MC" header frame, and marks
+ * the 15 directory frames free (state 0xA0, next-block link 0xFFFF), each
+ * frame with its XOR checksum in its last byte. */
 static void mc_format_image(uint8_t* card)
 {
     memset(card, 0, MC_CARD_SIZE);
@@ -154,6 +199,7 @@ static void mc_format_image(uint8_t* card)
     }
 }
 
+/// @brief Return nonzero when the slot's loaded image starts with the "MC" header signature.
 static int mc_is_formatted(int slot)
 {
     return s_card[slot][0] == 'M' && s_card[slot][1] == 'C';
@@ -161,10 +207,15 @@ static int mc_is_formatted(int slot)
 
 /* --- per-modset save safety ------------------------------------------ */
 
+/// @brief Write the slot's modset sidecar path, the image path with ".modset" appended, into out.
 static void mc_modset_sidecar_path(int slot, char* out, size_t cap) {
     snprintf(out, cap, "%s.modset", s_path[slot]);
 }
 
+/** @brief Load the slot's modset sidecar into s_ms_tag, leaving the tag empty when the file is absent.
+ *
+ * Reads at most 1023 bytes and strips trailing newline, carriage return and
+ * space characters. */
 static void mc_modset_read_sidecar(int slot) {
     char p[1300];
     mc_modset_sidecar_path(slot, p, sizeof p);
@@ -181,25 +232,30 @@ static void mc_modset_read_sidecar(int slot) {
         s_ms_tag[slot][--got] = '\0';
 }
 
+/** @brief Replace the slot's modset sidecar with tag and a newline, and adopt tag as the slot's sidecar tag when the write lands.
+ *
+ * @param slot Card slot, 0 or 1.
+ * @param tag The modset tag; "" is vanilla. */
 static void mc_modset_write_sidecar(int slot, const char* tag) {
     char p[1300];
+    char line[1100];
     mc_modset_sidecar_path(slot, p, sizeof p);
-    FILE* f = fopen(p, "wb");
-    if (!f) {
-        OPL_ERROR_F("memcard", "cannot write %s: %s", p, strerror(errno));
-        return;
-    }
-    fprintf(f, "%s\n", tag);
-    fclose(f);
+    int n = snprintf(line, sizeof line, "%s\n", tag);
+    if (n < 0 || (size_t)n >= sizeof line) return;
+    if (op_atomic_write_file(p, line, (size_t)n) != 0) return;
     snprintf(s_ms_tag[slot], sizeof s_ms_tag[slot], "%s", tag);
 }
 
-/* At card open: compare the sidecar tag against the running modset.
- * Mismatch WARNS and continues — progress is never blocked; the tag
- * only changes through the explicit --adopt-saves flow (or the
- * birth-tagging of a card that has no vanilla progress recorded). */
 static int s_ms_checked[2];
 
+/** @brief Compare the slot's sidecar tag against the running modset tag, once per slot per process.
+ *
+ * A mismatch warns and continues, so progress is never blocked. The tag
+ * changes here only under --adopt-saves, which rewrites the sidecar with
+ * the running tag. A card tagged with the running tag, or untagged with no
+ * mods active, is silent. The first call reads the sidecar, so s_ms_tag
+ * holds the file's tag afterwards.
+ * @param slot Card slot, 0 or 1. */
 static void mc_modset_check_open(int slot) {
     if (s_ms_checked[slot]) return; /* once per session per slot */
     s_ms_checked[slot] = 1;
@@ -215,31 +271,34 @@ static void mc_modset_check_open(int slot) {
     }
     if (!tag[0])
         OPL_WARN_F("memcard", "card %d holds VANILLA progress but mods "
-                   "are active (%s) — saving will mix modded progress "
+                   "are active (%s) - saving will mix modded progress "
                    "into it; pass --adopt-saves to accept and tag",
                    slot, cur);
     else if (!cur[0])
         OPL_WARN_F("memcard", "card %d is tagged with modset \"%s\" but "
-                   "no mods are active — its progress may depend on "
+                   "no mods are active - its progress may depend on "
                    "them; pass --adopt-saves to re-tag as vanilla",
                    slot, tag);
     else
         OPL_WARN_F("memcard", "card %d modset MISMATCH: tagged \"%s\", "
-                   "running \"%s\" — pass --adopt-saves to accept",
+                   "running \"%s\" - pass --adopt-saves to accept",
                    slot, tag, cur);
 }
 
-/* At each persisted write: birth-tag an untagged card under the active
- * modset (recorded truth, with a log); never silently CHANGE an
- * existing tag — a mismatched write warns once and leaves the tag, so
- * the mismatch keeps surfacing until explicitly adopted. */
+/** @brief Apply the modset tag rule to a write of the slot's card.
+ *
+ * A tag equal to the running modset tag is left alone. An untagged card
+ * written while mods are active is tagged with the running modset and
+ * logged. Any other mismatch, including a tagged card written with no mods
+ * active, leaves the tag unchanged and warns once per slot, so the
+ * mismatch keeps being reported until --adopt-saves retags the card. */
 static void mc_modset_on_write(int slot) {
     const char* cur = openpete_mods_modset_tag();
     const char* tag = s_ms_tag[slot];
     if (strcmp(tag, cur) == 0) return;
     if (!tag[0] && cur[0]) {
         mc_modset_write_sidecar(slot, cur);
-        OPL_INFO_F("memcard", "card %d: first save under modset \"%s\" — "
+        OPL_INFO_F("memcard", "card %d: first save under modset \"%s\" - "
                    "tagged", slot, cur);
         return;
     }
@@ -247,88 +306,263 @@ static void mc_modset_on_write(int slot) {
         s_ms_write_warned[slot] = 1;
         OPL_WARN_F("memcard", "card %d written under a modset that does "
                    "not match its tag (\"%s\" vs running \"%s\"); tag "
-                   "unchanged — pass --adopt-saves to re-tag",
+                   "unchanged - pass --adopt-saves to re-tag",
                    slot, tag, cur[0] ? cur : "vanilla");
     }
 }
 
-/* Persist a card image to disk (write-through after every mutation). */
-static void mc_flush(int slot)
+/** @brief Report whether the slot refuses writes, logging the reason once per slot.
+ *
+ * @param slot Card slot, 0 or 1.
+ * @return 1 when the slot's image is read-only or memory-only, else 0. */
+static int mc_write_refused(int slot)
 {
-    if (!s_loaded[slot]) return;
-    if (openpete_speculative) {
-        /* Runahead lookahead: this mutation belongs to a timeline that is
-         * about to be rolled back — persisting it would leak a phantom
-         * save to disk. The real tick re-runs the same guest code and
-         * flushes for real. (Residual: s_card[] itself is host state; a
-         * speculative mutation the real tick doesn't repeat would linger
-         * in the in-memory card until the next real write. Card writes
-         * happen at save points, which are not gameplay-live, and
-         * runahead is gated on liveness — accepted.) */
-        OPL_WARN_F("memcard", "flush during speculative tick suppressed "
-                   "(slot %d)", slot);
-        return;
+    if (!s_readonly[slot] && !s_mem_only[slot]) return 0;
+    if (!s_refuse_warned[slot]) {
+        s_refuse_warned[slot] = 1;
+        OPL_ERROR_F("memcard", "card %d: save refused - %s", slot,
+                    s_mem_only[slot] ? "no card file is usable (no card directory "
+                                       "resolves, or the file could not be read)"
+                                     : "the image is a headered format loaded read-only");
     }
-    FILE* f = fopen(s_path[slot], "wb");
-    if (!f) {
-        OPL_ERROR_F("memcard", "fopen %s for write failed: %s",
-                    s_path[slot], strerror(errno));
-        return;
-    }
-    if (fwrite(s_card[slot], 1, MC_CARD_SIZE, f) != MC_CARD_SIZE)
-        OPL_ERROR_F("memcard", "short write to %s", s_path[slot]);
-    fclose(f);
-    mc_modset_on_write(slot);
+    return 1;
 }
 
-/* Load a card image on first access, or provision one if absent. */
+/** @brief Report whether a slot write is suppressed because the tick is speculative (runahead).
+ *
+ * Runahead lookahead: the mutation belongs to a timeline that is about to
+ * be rolled back, and persisting it would leak a phantom save to disk. The
+ * real tick re-runs the same guest code and writes for real. s_card[]
+ * itself is host state; a speculative mutation the real tick does not
+ * repeat lingers in the in-memory card until the next real write. Card
+ * writes happen at save points, which are not gameplay-live, and runahead
+ * is gated on liveness.
+ * @param slot Card slot, 0 or 1, named in the warning.
+ * @return 1 when the write is suppressed. */
+static int mc_speculative_suppressed(int slot)
+{
+    if (!openpete_speculative) return 0;
+    OPL_WARN_F("memcard", "flush during speculative tick suppressed (slot %d)", slot);
+    return 1;
+}
+
+/** @brief Write the slot's card image to its file atomically and apply the modset tag rule for a write.
+ *
+ * Called after every mutation, so the file is written through. No-op when
+ * the slot is not loaded or the tick is speculative. On a refused or failed
+ * write the in-memory image is restored to the last persisted one, so the
+ * card the game sees stays the card on disk.
+ * @param slot Card slot, 0 or 1.
+ * @return 0 when the image is on disk (or nothing was due), -1 when the write failed. */
+static int mc_flush(int slot)
+{
+    if (!s_loaded[slot] || mc_speculative_suppressed(slot)) return 0;
+    if (mc_write_refused(slot) ||
+        op_atomic_write_file(s_path[slot], s_card[slot], MC_CARD_SIZE) != 0) {
+        memcpy(s_card[slot], s_disk[slot], MC_CARD_SIZE);
+        return -1;
+    }
+    memcpy(s_disk[slot], s_card[slot], MC_CARD_SIZE);
+    mc_modset_on_write(slot);
+    return 0;
+}
+
+/** @brief Write one 128-byte frame of the slot's card image in place and apply the modset tag rule for a write.
+ *
+ * The BIOS card path changes the image one frame per command; a frame is
+ * smaller than a device sector, so it is written where it lies instead of
+ * rewriting the 128 KiB image. A file that cannot take the in-place write
+ * (missing, or replaced by another program) falls back to the whole-image
+ * atomic write. On a refused or failed write the frame is restored from
+ * the last persisted image.
+ * @param slot Card slot, 0 or 1.
+ * @param frame Frame number, 0 to 1023.
+ * @return 0 when the frame is on disk (or nothing was due), -1 when the write failed. */
+static int mc_flush_frame(int slot, int frame)
+{
+    if (!s_loaded[slot] || mc_speculative_suppressed(slot)) return 0;
+    const size_t at = (size_t)frame * MC_SECTOR_SIZE;
+    if (mc_write_refused(slot)) {
+        memcpy(s_card[slot] + at, s_disk[slot] + at, MC_SECTOR_SIZE);
+        return -1;
+    }
+    if (op_file_write_at(s_path[slot], (long)at, s_card[slot] + at, MC_SECTOR_SIZE) != 0)
+        return mc_flush(slot);
+    memcpy(s_disk[slot] + at, s_card[slot] + at, MC_SECTOR_SIZE);
+    mc_modset_on_write(slot);
+    return 0;
+}
+
+/* Headered card-image containers: a fixed header, then the raw 128 KiB
+ * image. Detected by total size and magic, loaded read-only. */
+typedef struct {
+    const char* name;
+    long        size;       /* header + MC_CARD_SIZE */
+    long        header;
+    const char* magic;
+    size_t      magic_len;
+} mc_container_t;
+
+static const mc_container_t k_containers[] = {
+    { "DexDrive .gme",  3904 + MC_CARD_SIZE, 3904, "123-456-STD", 11 },
+    { "VGS .mem",       64 + MC_CARD_SIZE,   64,   "VgsM",        4 },
+    { "PSP/PS3 .vmp",   128 + MC_CARD_SIZE,  128,  "\0PMV",       4 },
+};
+
+/** @brief Load the payload of a headered image of a known container format into the slot, read-only.
+ *
+ * @param slot Card slot, 0 or 1.
+ * @param f The image, open for reading.
+ * @param size Its size in bytes.
+ * @return 1 when a container matched and its payload was read, else 0. */
+static int mc_load_container(int slot, FILE* f, long size)
+{
+    for (size_t i = 0; i < sizeof k_containers / sizeof k_containers[0]; i++) {
+        const mc_container_t* c = &k_containers[i];
+        char magic[16];
+        if (size != c->size || fseek(f, 0, SEEK_SET) != 0 ||
+            fread(magic, 1, c->magic_len, f) != c->magic_len ||
+            memcmp(magic, c->magic, c->magic_len) != 0)
+            continue;
+        if (fseek(f, c->header, SEEK_SET) != 0 ||
+            fread(s_card[slot], 1, MC_CARD_SIZE, f) != MC_CARD_SIZE)
+            return 0;
+        s_readonly[slot] = 1;
+        OPL_WARN_F("memcard", "card %d: %s is a %s image; loaded read-only - "
+                   "saves are refused until it is converted to a raw 128 KiB .mcr",
+                   slot, s_path[slot], c->name);
+        return 1;
+    }
+    return 0;
+}
+
+/** @brief Rename the slot's image aside to the first free "<path>.bad-<n>", n from 1 to 999.
+ *
+ * @param slot Card slot, 0 or 1.
+ * @return 0 when renamed, -1 when no free name exists or the rename fails. */
+static int mc_set_aside(int slot)
+{
+    char aside[1300];
+    for (int n = 1; n < 1000; n++) {
+        snprintf(aside, sizeof aside, "%s.bad-%d", s_path[slot], n);
+        FILE* probe = fopen(aside, "rb");
+        if (probe) { fclose(probe); continue; }
+        if (rename(s_path[slot], aside) != 0) break;
+        OPL_ERROR_F("memcard", "card %d: %s is not a 128 KiB card image; moved to %s "
+                    "and a new card provisioned", slot, s_path[slot], aside);
+        return 0;
+    }
+    OPL_ERROR_F("memcard", "card %d: %s is not a 128 KiB card image and cannot be "
+                "moved aside (%s); the slot runs in memory and saves are refused",
+                slot, s_path[slot], strerror(errno));
+    return -1;
+}
+
+enum { MC_FILE_LOADED, MC_FILE_ABSENT, MC_FILE_UNUSABLE };
+
+/** @brief Read the slot's image file into s_card, classifying what the file holds.
+ *
+ * A raw 131072-byte image loads as is and a known headered container loads
+ * read-only. A file that exists but cannot be opened or read is unusable,
+ * so provisioning never replaces a card it could not read. Any other file
+ * (truncated, oversized, unknown header) is renamed aside so that
+ * provisioning never writes over it.
+ * @param slot Card slot, 0 or 1.
+ * @return MC_FILE_LOADED, MC_FILE_ABSENT (no file, or moved aside), or
+ *         MC_FILE_UNUSABLE (a bad file that could not be moved aside). */
+static int mc_load_file(int slot)
+{
+    FILE* f = fopen(s_path[slot], "rb");
+    if (!f) {
+        if (errno == ENOENT) return MC_FILE_ABSENT;
+        OPL_ERROR_F("memcard", "card %d: %s cannot be opened (%s); the slot runs in "
+                    "memory and saves are refused", slot, s_path[slot], strerror(errno));
+        return MC_FILE_UNUSABLE;
+    }
+    long size = (fseek(f, 0, SEEK_END) == 0) ? ftell(f) : -1;
+    int loaded = 0;
+    int read_failed = size < 0;
+    if (size == MC_CARD_SIZE) {
+        loaded = fseek(f, 0, SEEK_SET) == 0 &&
+                 fread(s_card[slot], 1, MC_CARD_SIZE, f) == MC_CARD_SIZE;
+        read_failed = !loaded;
+    } else if (size > 0) {
+        loaded = mc_load_container(slot, f, size);
+        read_failed = !loaded && ferror(f);
+    }
+    fclose(f);
+    if (loaded) return MC_FILE_LOADED;
+    if (read_failed) {
+        OPL_ERROR_F("memcard", "card %d: %s could not be read; the slot runs in memory "
+                    "and saves are refused", slot, s_path[slot]);
+        return MC_FILE_UNUSABLE;
+    }
+    return mc_set_aside(slot) == 0 ? MC_FILE_ABSENT : MC_FILE_UNUSABLE;
+}
+
+/** @brief Load the slot's card image on first access, or provision one when the file is absent or unusable.
+ *
+ * A loaded image runs the modset tag check. A provisioned image is
+ * formatted, or zeroed under --card-unformatted, and written to the file at
+ * once, which tags it under the active modset. When no image path
+ * resolves, or a bad file cannot be moved aside, the slot gets an in-memory
+ * card, formatted or zeroed under --card-unformatted, whose writes are
+ * refused, so a save reports a card error to the game instead of being lost
+ * at exit.
+ * @param slot Card slot, 0 or 1. */
 static void mc_ensure_loaded(int slot)
 {
     if (s_loaded[slot]) return;
-    if (mc_resolve_path(slot) != 0) {
-        /* No usable path — fall back to an in-memory formatted card so the
-         * game still sees a working (if non-persistent) card. */
-        mc_format_image(s_card[slot]);
+    int st = MC_FILE_UNUSABLE;
+    if (mc_resolve_path(slot) != 0)
+        OPL_ERROR_F("memcard", "card %d: no card directory resolves; the slot runs "
+                    "in memory and saves are refused", slot);
+    else
+        st = mc_load_file(slot);
+    if (st == MC_FILE_LOADED) {
+        memcpy(s_disk[slot], s_card[slot], MC_CARD_SIZE);
         s_loaded[slot] = 1;
+        OPL_INFO_F("memcard", "loaded card %d from %s", slot, s_path[slot]);
+        mc_modset_check_open(slot);
         return;
     }
 
-    FILE* f = fopen(s_path[slot], "rb");
-    if (f) {
-        size_t got = fread(s_card[slot], 1, MC_CARD_SIZE, f);
-        fclose(f);
-        if (got == MC_CARD_SIZE) {
-            s_loaded[slot] = 1;
-            OPL_INFO_F("memcard", "loaded card %d from %s", slot, s_path[slot]);
-            mc_modset_check_open(slot);
-            return;
-        }
-        OPL_ERROR_F("memcard", "%s: short read (%zu/%d) — reprovisioning",
-                    s_path[slot], got, MC_CARD_SIZE);
-    }
-
-    /* First run for this slot: provision + materialize on disk. The
-     * flush birth-tags the fresh card under the active modset. */
     if (s_unformatted) memset(s_card[slot], 0, MC_CARD_SIZE);
     else               mc_format_image(s_card[slot]);
+    memcpy(s_disk[slot], s_card[slot], MC_CARD_SIZE);
     s_loaded[slot] = 1;
-    mc_flush(slot);
-    OPL_INFO_F("memcard", "provisioned %s card %d at %s",
-               s_unformatted ? "unformatted" : "formatted", slot, s_path[slot]);
+    if (st == MC_FILE_UNUSABLE) {
+        s_mem_only[slot] = 1;
+        return;
+    }
+    /* First run for this slot: materialize on disk. The flush birth-tags
+     * the fresh card under the active modset. */
+    if (mc_flush(slot) == 0)
+        OPL_INFO_F("memcard", "provisioned %s card %d at %s",
+                   s_unformatted ? "unformatted" : "formatted", slot, s_path[slot]);
 }
 
-static uint8_t* mc_dir_frame(int slot, int block)   /* block 1..15 */
+/** @brief Return the slot's directory frame for data block block, sector block of the image.
+ *
+ * The pointer aims into s_card and is not range-checked; block is 1 to 15.
+ * @param slot Card slot, 0 or 1.
+ * @param block Data block number, 1 to 15. */
+static uint8_t* mc_dir_frame(int slot, int block)
 {
     return &s_card[slot][block * MC_SECTOR_SIZE];
 }
 
+/// @brief Return the little-endian u32 state word at the start of a directory frame.
 static uint32_t mc_frame_state(const uint8_t* de)
 {
     return (uint32_t)de[0] | ((uint32_t)de[1] << 8) |
            ((uint32_t)de[2] << 16) | ((uint32_t)de[3] << 24);
 }
 
-/* Return the first (in-use) directory block holding file `name`, or -1. */
+/** @brief Return the directory block (1 to 15) whose first-block frame names file name, or -1.
+ *
+ * Only frames in state 0x51, the first block of a file, are considered; the
+ * name is compared over the MC_NAME_MAX bytes at offset 0x0A. */
 static int mc_find_file(int slot, const char* name)
 {
     for (int blk = 1; blk <= 15; blk++) {
@@ -340,7 +574,15 @@ static int mc_find_file(int slot, const char* name)
     return -1;
 }
 
-/* Compute (present, formatted, new-card) verdict for a slot and latch it. */
+/** @brief Return the libmcrd result code for a slot's presence, format and new-card state.
+ *
+ * Checks in order: slot absent gives MC_ERR_CARD_NOT_EXIST; otherwise the
+ * image is loaded and an unformatted image gives MC_ERR_NOT_FORMAT; a set
+ * new-card flag gives MC_ERR_NEW_CARD once and is cleared, so the next
+ * call on the same card returns MC_ERR_NONE. The caller (mc_probe) latches
+ * the result.
+ * @param slot Card slot, 0 or 1.
+ * @return One of MC_ERR_CARD_NOT_EXIST, MC_ERR_NOT_FORMAT, MC_ERR_NEW_CARD, MC_ERR_NONE. */
 static int mc_verdict(int slot)
 {
     if (!s_present[slot]) return MC_ERR_CARD_NOT_EXIST;
@@ -350,6 +592,11 @@ static int mc_verdict(int slot)
     return MC_ERR_NONE;
 }
 
+/** @brief Record a finished command and its result for the game's MemCardSync poll.
+ *
+ * Host I/O completes inside the call, so the status is always finished.
+ * @param cmds Command code, one of the MC_FUNC values.
+ * @param rslt Result code, an MC_ERR value. */
 static void mc_latch(int cmds, int rslt)
 {
     s_mc_cmds   = cmds;
@@ -391,7 +638,7 @@ void openpete_memcard_set_adopt(int on)
 void openpete_memcard_startup_check(void)
 {
     /* Spyro only touches the card from its save UI, but the modset
-     * warning is about the LAUNCH configuration — surface it at startup.
+     * warning is about the LAUNCH configuration - surface it at startup.
      * Existing images only: a fresh dir has no progress to protect (the
      * game's first real write birth-tags via mc_flush). */
     for (int slot = 0; slot < 2; slot++) {
@@ -426,13 +673,25 @@ void openpete_memcard_stop(void)
     s_mc_status = MC_SYNC_NOTHING;
 }
 
-/* Both channel encodings reach the same slot: libmcrd passes the raw PSX port
- * (port A = 0x00, port B = 0x10) and the BIOS card API passes a plain 0 or 1. */
+/** @brief Map a channel in either encoding to its slot, 0 or 1.
+ *
+ * libmcrd passes the raw PSX port (port A = 0x00, port B = 0x10) and the
+ * BIOS card API passes a plain 0 or 1; both reach the same slot. A value
+ * with low-nibble bits takes bit 0, else bit 4. */
 static int mc_chan_slot(int chan)
 {
     return (chan & 0x0F) ? (chan & 1) : ((chan >> 4) & 1);
 }
 
+/** @brief Probe the card in port chan for command func and latch the result.
+ *
+ * The slot is bit 4 of chan, the libmcrd port encoding. The result comes
+ * from mc_verdict and is latched with func.
+ * @param chan Raw PSX port, 0x00 for slot 0 or 0x10 for slot 1.
+ * @param func MC_FUNC_EXIST or MC_FUNC_ACCEPT.
+ * @param out_cmds Receives func; may be NULL.
+ * @param out_rslt Receives the result code; may be NULL.
+ * @return 0 when the slot holds no card, else 1. */
 static int mc_probe(int chan, int func, int* out_cmds, int* out_rslt)
 {
     int slot = (chan >> 4) & 1;
@@ -453,7 +712,11 @@ int openpete_memcard_accept(int chan, int* out_cmds, int* out_rslt)
     return mc_probe(chan, MC_FUNC_ACCEPT, out_cmds, out_rslt);
 }
 
-/* Bounds-check a (block, ofs, bytes) range against the card image. */
+/** @brief Return 1 when bytes bytes at offset ofs of block block lie inside the card image, else 0.
+ *
+ * Negative ofs or bytes fail. The range is checked against the whole
+ * 128 KiB image, not the file's own blocks, so a range may run past the
+ * file's first block into the blocks that follow it in the image. */
 static int mc_range_ok(int block, int ofs, int bytes)
 {
     if (ofs < 0 || bytes < 0) return 0;
@@ -495,9 +758,9 @@ int openpete_memcard_write(int chan, const char* name, const void* src_host,
         return MC_ERR_FILE_NOT_EXIST;
     }
     memcpy(&s_card[slot][blk * MC_BLOCK_SIZE + ofs], src_host, (size_t)bytes);
-    mc_flush(slot);
-    mc_latch(MC_FUNC_WRITE, MC_ERR_NONE);
-    return MC_ERR_NONE;
+    int rslt = mc_flush(slot) == 0 ? MC_ERR_NONE : MC_ERR_CARD_INVALID;
+    mc_latch(MC_FUNC_WRITE, rslt);
+    return rslt;
 }
 
 int openpete_memcard_create(int chan, const char* name, int blocks)
@@ -541,27 +804,30 @@ int openpete_memcard_create(int chan, const char* name, int blocks)
         de[9] = (uint8_t)((next >> 8) & 0xFF);
         de[MC_SECTOR_SIZE - 1] = mc_frame_checksum(de);
     }
-    mc_flush(slot);
-    return MC_ERR_NONE;
+    return mc_flush(slot) == 0 ? MC_ERR_NONE : MC_ERR_CARD_INVALID;
 }
 
 int openpete_memcard_format(int chan)
 {
     int slot = (chan >> 4) & 1;
     if (!s_present[slot]) return MC_ERR_CARD_NOT_EXIST;
-    if (mc_resolve_path(slot) != 0) { /* keep going with in-memory image */ }
+    mc_ensure_loaded(slot);
     mc_format_image(s_card[slot]);
-    s_loaded[slot] = 1;
-    mc_flush(slot);
-    return MC_ERR_NONE;
+    return mc_flush(slot) == 0 ? MC_ERR_NONE : MC_ERR_CARD_INVALID;
 }
 
 int openpete_memcard_sync(int mode, int* out_cmds, int* out_rslt)
 {
     (void)mode;   /* sync and async both complete instantly */
+    /* The game's libmcrd MemCardSync reports a finished
+     * command once: it clears the completion flag as it returns 1, and a
+     * later call with nothing pending returns -1 and leaves the out-slots
+     * alone. */
+    if (s_mc_status != MC_SYNC_FINISHED) return MC_SYNC_NOTHING;
     if (out_cmds && s_mc_cmds != -1) *out_cmds = s_mc_cmds;
     if (out_rslt && s_mc_rslt != -1) *out_rslt = s_mc_rslt;
-    return s_mc_status;
+    s_mc_status = MC_SYNC_NOTHING;
+    return MC_SYNC_FINISHED;
 }
 
 /* --- raw frame access ----------------------------------------------------
@@ -595,9 +861,7 @@ int openpete_memcard_write_frame(int chan, int frame, const void* src_host)
     if (!s_present[slot] || !src_host) return -1;
     if (frame < 0 || frame >= MC_CARD_SIZE / MC_SECTOR_SIZE) return -1;
     mc_ensure_loaded(slot);
-    mc_modset_on_write(slot);
     memcpy(s_card[slot] + (size_t)frame * MC_SECTOR_SIZE, src_host,
            MC_SECTOR_SIZE);
-    mc_flush(slot);
-    return 0;
+    return mc_flush_frame(slot, frame);
 }

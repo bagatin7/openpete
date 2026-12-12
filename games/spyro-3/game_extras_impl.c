@@ -8,6 +8,7 @@
 
 #include "game_extras.h"
 #include "openpete_psx.h"
+#include "openpete_memcard.h"
 #include "spyro_overlay_table.h"
 #include "psyq/psyq_game_hooks.h"
 #include "write_census.h"
@@ -211,6 +212,20 @@ static void checksum_verdict(CPUState* cpu) {
 }
 
 int psx_override_dispatch_game(CPUState* cpu, uint32_t addr) {
+    /* The title, pause/options and loading overlays each carry libcard's
+     * blocking bu and raw-sector waits. Deliver the pending IRQs before
+     * the original routine consumes the flags its event handlers set. */
+    switch (addr) {
+    case 0x8007DC2Cu: case 0x8007DD04u:
+        if (spyro_get_active_overlay_magic() == 9) openpete_psx_bios_finish_card_wait(cpu);
+        break;
+    case 0x80079E98u: case 0x80079F70u:
+        if (spyro_get_active_overlay_magic() == 11) openpete_psx_bios_finish_card_wait(cpu);
+        break;
+    case 0x8007B43Cu: case 0x8007B514u:
+        if (spyro_get_active_overlay_magic() == 8) openpete_psx_bios_finish_card_wait(cpu);
+        break;
+    }
     /* Debug free camera (F): while engaged and gameplay is live, drive the
      * camera in place of func_8001204C and suppress it and the player update
      * func_8003E83C. Inactive: one bool test. */

@@ -35,6 +35,8 @@
  *                           status, bu-layer and command kind bits) and
  *                           each port's pending sector, buffer and device
  *                           id (pack_ver 5)
+ *           From pack version 6 these seven words are reserved. The card
+ *           driver and file table are restored with guest RAM.
  *   [38]     pad_seq        length of that sequence (pack_ver 5)
  *   [39..40] defer_rec/vbl  the reference's completion record and VBLANK
  *                           of the deferred read under the schedule
@@ -51,7 +53,7 @@
 extern "C" {
 #endif
 
-#define PSYQ_THUNK_STATE_PACK_VER 5u
+#define PSYQ_THUNK_STATE_PACK_VER 6u
 #define PSYQ_THUNK_STATE_WORDS    43u
 #define PSYQ_THUNK_STATE_BYTES    (PSYQ_THUNK_STATE_WORDS * 4u)
 #define PSYQ_THUNK_STATE_V1_BYTES 96u

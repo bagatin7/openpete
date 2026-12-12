@@ -497,7 +497,10 @@ static void psyq_vbl_body(CPUState* cpu, int wait) {
      * chain): a command the callback issues is first served by the next
      * vblank's step, and an event the step delivers is visible to the
      * callback of the same vblank. */
-    for (int i = 0; i < wait; i++) openpete_psx_bios_vbl(cpu);
+    for (int i = 0; i < wait; i++) {
+        openpete_psx_bios_vbl_at(cpu, openpete_sched_pos() + (uint32_t)i + 1u);
+        if (i + 1 < wait) openpete_psx_bios_vbl_complete(cpu);
+    }
 
     /* The port's pad buffer as the game left it: libpad's handler rewrites
      * it only from a poll (0x42), and a vblank spent on a configuration
@@ -559,6 +562,7 @@ static void psyq_vbl_body(CPUState* cpu, int wait) {
 
     /* A disc read the drive would still be busy with: its completion is the
      * last thing this VBL delivers, after the frame's own callbacks. */
+    openpete_psx_bios_vbl_complete(cpu);
     cd_defer_tick(cpu, (uint32_t)wait);
 }
 
@@ -587,7 +591,12 @@ void psyq_StopCallback(CPUState* cpu) {
 /* Clears every registered callback and returns the previous VSync one. PSYQ
  * calls this from its own init path before installing handlers. */
 void psyq_ResetCallback(CPUState* cpu) {
+    static bool started;
     cpu->v0 = (uint32_t)ResetCallback();
+    if (!started) {
+        started = true;
+        openpete_psx_bios_reset_callback_events();
+    }
 }
 
 /* DMA completion handlers, by channel.
@@ -899,9 +908,7 @@ extern "C" void psyq_thunk_state_save(void* dst) {
     put_word(p, 28, s_cd_load_budget);
     put_word(p, 29, s_cd_load_prev);
     put_word(p, 30, s_pad_busy_vbls);
-    uint32_t card[PSX_BIOS_CARD_STATE_WORDS];
-    openpete_psx_bios_card_state_get(card);
-    for (uint32_t i = 0; i < PSX_BIOS_CARD_STATE_WORDS; i++) put_word(p, 31u + i, card[i]);
+    for (uint32_t i = 0; i < PSX_BIOS_CARD_STATE_WORDS; i++) put_word(p, 31u + i, 0u);
     put_word(p, 38, s_pad_seq_vbls);
     put_word(p, 39, s_cd_defer_rec);
     put_word(p, 40, s_cd_defer_vbl);
@@ -914,7 +921,7 @@ extern "C" uint32_t psyq_thunk_state_bytes_for(uint32_t ver) {
     if (ver == 2u) return PSYQ_THUNK_STATE_V2_BYTES;
     if (ver == 3u) return PSYQ_THUNK_STATE_V3_BYTES;
     if (ver == 4u) return PSYQ_THUNK_STATE_V4_BYTES;
-    if (ver == 5u) return PSYQ_THUNK_STATE_BYTES;
+    if (ver == 5u || ver == PSYQ_THUNK_STATE_PACK_VER) return PSYQ_THUNK_STATE_BYTES;
     return 0u;
 }
 
@@ -960,7 +967,7 @@ extern "C" int psyq_thunk_state_load(const void* src, uint32_t size) {
     uint32_t card[PSX_BIOS_CARD_STATE_WORDS] = { 0u };
     if (ver >= 5u)
         for (uint32_t i = 0; i < PSX_BIOS_CARD_STATE_WORDS; i++) card[i] = get_word(p, 31u + i);
-    openpete_psx_bios_card_state_set(card);
+    if (ver <= 5u) openpete_psx_bios_card_state_load_legacy(card);
     return 0;
 }
 
@@ -990,12 +997,6 @@ extern "C" void psyq_thunk_state_scramble(void) {
     s_cd_defer_rec     = 0xD5D50011u;
     s_cd_defer_vbl     = 0xD5D50013u;
     s_cd_defer_clock   = 0xD5D50017D5D50015ull;
-    {
-        uint32_t card[PSX_BIOS_CARD_STATE_WORDS];
-        for (uint32_t i = 0; i < PSX_BIOS_CARD_STATE_WORDS; i++) card[i] = 0xE5E50001u + 2u * i;
-        card[0] = 0x7FFFFFFFu;
-        openpete_psx_bios_card_state_set(card);
-    }
     s_xa_filter_file = 0x1FF;
     s_xa_filter_chan = 0x2FF;
     for (uint32_t i = 0; i < PSYQ_INTR_SLOTS; i++)
@@ -2633,7 +2634,12 @@ static uint32_t s_spu_xfer_addr; /* SpuSetTransferStartAddr, advanced by SpuWrit
 
 void psyq_SpuInit(CPUState* cpu) {
     (void)cpu;
+    static bool started;
     SpuInit();
+    if (!started) {
+        started = true;
+        openpete_psx_bios_spu_start_events();
+    }
     psyq_game_sfx_arm();
 }
 

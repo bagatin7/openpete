@@ -538,7 +538,7 @@ int openpete_state_load_file(const char* path, CPUState* cpu,
     /* The kernel's fixed low-RAM words are constant over a run and absent
      * from a state written before the boot seeded them; re-seeding is
      * idempotent on a state that carries them. */
-    openpete_psx_bios_seed_ram(openpete_psx_get_ram());
+    openpete_psx_bios_reseed_ram(openpete_psx_get_ram());
     memcpy(openpete_psx_get_scratch(), scratch_buf, OPENPETE_PSX_SCRATCH_SIZE);
     (void)PsyX_VRAM_Restore(vram_buf, hdr.vram_bytes);
     (void)PsyX_SPUAL_RestoreMem(spumem_buf, hdr.spu_mem_bytes);
